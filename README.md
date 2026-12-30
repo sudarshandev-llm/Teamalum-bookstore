@@ -46,10 +46,6 @@ flowchart LR
    npm run check
    ```
 
-## What I Learned
-
-_To be added by Sudarshan Hadmode._
-
 ## Credits
 
 - **Sudarshan Hadmode**
