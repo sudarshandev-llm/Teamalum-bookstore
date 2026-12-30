@@ -1587,23 +1587,38 @@ function clearEntitlement(){
   localStorage.removeItem(LICENSE_KEY);
 }
 
-/* Validate a code against the server.
-   `redeem_code` binds the device AND the account; `validate_code`
-   is the pre-migration fallback so the site keeps working if the
-   database migration has not been applied yet. */
-async function validateLicense(code, deviceId){
-  const sb = window._supabase;
-  if (!sb) throw new Error('offline');
+/* Ensure the visitor has an active Supabase session before calling
+   authenticated-only redemption RPCs. */
+async function hasActiveSession(){
+  const sb = window._supabase || (typeof supabase !== 'undefined' ? supabase : null);
+  if (!sb || !sb.auth) return false;
+  try {
+    const { data } = await sb.auth.getSession();
+    return Boolean(data && data.session && data.session.user);
+  } catch {
+    return false;
+  }
+}
 
-  let { data, error } = await sb.rpc('redeem_code', {
+/* Single atomic server-side redemption/validation call (authenticated only).
+   `redeem_code` handles both modern `subscriptions` and legacy `redeem_codes`
+   atomically inside one Postgres transaction with row-level locks. */
+async function validateLicense(code, deviceId){
+  const sb = window._supabase || (typeof supabase !== 'undefined' ? supabase : null);
+  if (!sb) throw new Error('offline');
+  if (!(await hasActiveSession())) {
+    return { valid: false, reason: 'auth_required' };
+  }
+
+  const { data, error } = await sb.rpc('redeem_code', {
     p_code: code, p_device_id: deviceId, p_device_label: getDeviceLabel()
   });
-  if (error && /redeem_code|PGRST202|not found/i.test(error.message || '')) {
-    ({ data, error } = await sb.rpc('validate_code', {
-      p_code: code, p_device_id: deviceId, p_device_label: getDeviceLabel()
-    }));
+  if (error) {
+    if (error.code === '42501' || /Authentication required/i.test(error.message || '')) {
+      return { valid: false, reason: 'auth_required' };
+    }
+    throw error;
   }
-  if (error) throw error;
   return data || {};
 }
 
@@ -1636,12 +1651,19 @@ function redeemCode(){
         result.className = 'redeem-result success';
         result.textContent = '✅ License verified! Opening your book...';
         readerState.licensed = true;
-        await loadChapters(code, true);
-        setTimeout(() => { goTo(14); }, 900);
-      } else if (data && data.reason === 'not_found' && typeof window.redeemLicense === 'function') {
-        // Legacy redeem_codes registry (requires Google sign-in)
-        result.textContent = '⏳ Verifying legacy code...';
-        window.redeemLicense(code, result);
+        if (data.source === 'legacy') {
+          localStorage.setItem('sb-grant', JSON.stringify({
+            code, plan: data.plan || null, activated_at: new Date().toISOString(), expires_at: data.expires_at || null
+          }));
+          setTimeout(() => { goTo(3); }, 900);
+        } else {
+          await loadChapters(code, true);
+          setTimeout(() => { goTo(14); }, 900);
+        }
+      } else if (data && data.reason === 'auth_required') {
+        result.className = 'redeem-result error';
+        result.textContent = 'Please sign in with Google first, then redeem your code.';
+        if (typeof window.handleAuthClick === 'function') window.handleAuthClick();
       } else {
         result.className = 'redeem-result error';
         result.textContent = redeemErrorText(data && data.reason);
@@ -1657,8 +1679,12 @@ function redeemCode(){
 
 function redeemErrorText(reason){
   switch(reason){
+    case 'auth_required':         return 'Please sign in with Google first to verify or redeem your license.';
     case 'expired':               return '❌ This license has expired. Please renew via WhatsApp.';
     case 'revoked':               return '❌ This license has been revoked. Contact support.';
+    case 'used':                  return '❌ This code has already been redeemed.';
+    case 'assigned_to_other_user':
+    case 'bound_to_other_user':   return '❌ This license is linked to a different account. Sign in with the purchasing email or contact support.';
     case 'device_limit':          return '❌ Device limit reached (3 devices). Contact support to reset.';
     case 'payment_not_verified':  return '❌ Payment for this license is still being verified. Please try again shortly.';
     case 'device_not_bound':      return '❌ This device is not registered for this license. Redeem the code here first.';
@@ -1801,6 +1827,12 @@ async function openReader(){
   goTo(14);
   try {
     const data = await validateLicense(ent.code, getDeviceId());
+    if (data && data.reason === 'auth_required') {
+      // Keep stored entitlement intact while prompting the buyer to sign in.
+      renderReaderError(redeemErrorText('auth_required'));
+      if (typeof window.handleAuthClick === 'function') window.handleAuthClick();
+      return;
+    }
     if (!data || !data.valid) {
       clearEntitlement();
       updateUnlockUi(false);
@@ -1815,12 +1847,17 @@ async function openReader(){
   }
 }
 
-/* Called on page load: re-validate any stored license. */
+/* Called on page load: re-validate any stored license when signed in. */
 async function checkEntitlement(){
   const ent = loadEntitlement();
   if (!ent || !ent.code) { updateUnlockUi(false); return; }
   try {
     const data = await validateLicense(ent.code, getDeviceId());
+    if (data && data.reason === 'auth_required') {
+      // Do NOT clear localStorage entitlement before the user signs in.
+      updateUnlockUi(false);
+      return;
+    }
     if (!data || !data.valid) { clearEntitlement(); updateUnlockUi(false); return; }
     persistEntitlement(ent.code, data);
     readerState.licensed = true;
@@ -2030,81 +2067,25 @@ window.goTo = function(n) {
   if (n === 13) loadProfilePage();
 };
 
-/* --- Real License Redemption (web-only access) --- */
-const PLAN_DAYS = { '1M': 30, '3M': 90, 'LT': null };
-
+/* --- Unified Server-Side License Redemption --- */
+// Legacy direct-table access to `redeem_codes` and `licenses` was removed.
+// All redemption now goes through the single atomic `redeem_code` Postgres RPC.
 window.redeemLicense = async function(code, resultEl) {
-  if (!currentUser) {
-    resultEl.className = 'redeem-result error';
-    resultEl.textContent = 'Please sign in with Google first, then redeem your code.';
-    window.handleAuthClick();
+  const data = await validateLicense(String(code || '').trim().toUpperCase(), getDeviceId());
+  if (data && data.valid) {
+    persistEntitlement(code, data);
+    localStorage.setItem('sb-grant', JSON.stringify({
+      code, plan: data.plan || null, activated_at: new Date().toISOString(), expires_at: data.expires_at || null
+    }));
+    resultEl.className = 'redeem-result success';
+    resultEl.textContent = '✅ Access unlocked! Opening your book...';
+    setTimeout(() => { goTo(3); }, 1200);
     return;
   }
-
-  try {
-    // 1. Look up the code
-    const { data: codeRows, error: codeErr } = await supabase
-      .from('redeem_codes')
-      .select('*')
-      .ilike('code', code)
-      .limit(1);
-    if (codeErr) throw codeErr;
-
-    const rec = codeRows && codeRows[0];
-    if (!rec) {
-      resultEl.className = 'redeem-result error';
-      resultEl.textContent = '❌ Invalid license code. Please check and try again.';
-      return;
-    }
-    if (rec.status !== 'available') {
-      resultEl.className = 'redeem-result error';
-      resultEl.textContent = '❌ This code has already been ' + rec.status + '.';
-      return;
-    }
-    if (rec.expires_at && new Date(rec.expires_at) <= Date.now()) {
-      resultEl.className = 'redeem-result error';
-      resultEl.textContent = '❌ This code has expired. Please contact support.';
-      return;
-    }
-
-    // 2. Compute license expiry from plan
-    const days = PLAN_DAYS[rec.plan];
-    const now = new Date();
-    const expiresAt = days ? new Date(now.getTime() + days * 86400000).toISOString() : null;
-
-    // 3. Mark code used + create license (small transaction via sequential calls)
-    const { error: useErr } = await supabase
-      .from('redeem_codes')
-      .update({ status: 'used', used_by: currentUser.id, used_at: now.toISOString(), updated_at: now.toISOString() })
-      .eq('id', rec.id)
-      .eq('status', 'available');
-    if (useErr) throw useErr;
-
-    const { error: licErr } = await supabase
-      .from('licenses')
-      .insert({
-        user_id: currentUser.id,
-        code: rec.code,
-        plan: rec.plan,
-        status: 'active',
-        purchased_at: now.toISOString(),
-        activated_at: now.toISOString(),
-        expires_at: expiresAt,
-        metadata: { source: 'redeem' }
-      });
-    if (licErr) throw licErr;
-
-    // 4. Grant web-only reading access (no download)
-    const grant = { code: rec.code, plan: rec.plan, activated_at: now.toISOString(), expires_at: expiresAt };
-    localStorage.setItem('sb-grant', JSON.stringify(grant));
-
-    resultEl.className = 'redeem-result success';
-    resultEl.textContent = '✅ ' + (rec.plan === 'LT' ? 'Lifetime' : rec.plan === '1M' ? '1 Month' : '3 Months') + ' access unlocked! Opening your book...';
-    setTimeout(() => { goTo(3); }, 1500);
-  } catch (e) {
-    console.error('Redeem error:', e);
-    resultEl.className = 'redeem-result error';
-    resultEl.textContent = '⚠️ Could not redeem code. Please contact support.';
+  resultEl.className = 'redeem-result error';
+  resultEl.textContent = redeemErrorText(data && data.reason);
+  if (data && data.reason === 'auth_required' && typeof window.handleAuthClick === 'function') {
+    window.handleAuthClick();
   }
 };
 
