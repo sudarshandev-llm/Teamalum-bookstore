@@ -1,0 +1,5 @@
+User-agent: *
+Disallow: /admin
+Disallow: /admin-subscriptions.html
+Allow: /
+Sitemap: https://teamalum-bookstore.vercel.app/sitemap.xml
